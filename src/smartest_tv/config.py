@@ -44,6 +44,14 @@ def load() -> dict[str, Any]:
             tv["ip"] = os.environ["TV_IP"]
         if os.environ.get("TV_MAC"):
             tv["mac"] = os.environ["TV_MAC"]
+        elif not tv.get("mac"):
+            # Private fallback written by save() when TV_MAC is absent.
+            private = CONFIG_DIR / "tv_mac"
+            if private.exists():
+                try:
+                    tv["mac"] = private.read_text().strip()
+                except OSError:
+                    pass
         config["tv"] = tv
 
     return config
@@ -66,8 +74,16 @@ def save(platform: str, ip: str, mac: str = "", name: str = "") -> Path:
         f'platform = "{platform}"',
         f'ip = "{ip}"',
     ]
-    if mac:
-        lines.append(f'mac = "{mac}"')
+    # Never persist the MAC in config.toml: it is locally unique hardware
+    # identity and tends to leak into logs, screenshots and support bundles.
+    # Prefer the TV_MAC env var; otherwise keep it in a 0600 private file.
+    if mac and not os.environ.get("TV_MAC"):
+        private = CONFIG_DIR / "tv_mac"
+        private.write_text(mac.strip() + "\n")
+        try:
+            private.chmod(0o600)
+        except OSError:
+            pass
     if name:
         lines.append(f'name = "{name}"')
     lines.append("")
