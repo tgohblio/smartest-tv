@@ -44,14 +44,6 @@ def load() -> dict[str, Any]:
             tv["ip"] = os.environ["TV_IP"]
         if os.environ.get("TV_MAC"):
             tv["mac"] = os.environ["TV_MAC"]
-        elif not tv.get("mac"):
-            # Private fallback written by save() when TV_MAC is absent.
-            private = CONFIG_DIR / "tv_mac"
-            if private.exists():
-                try:
-                    tv["mac"] = private.read_text().strip()
-                except OSError:
-                    pass
         config["tv"] = tv
 
     return config
@@ -74,16 +66,18 @@ def save(platform: str, ip: str, mac: str = "", name: str = "") -> Path:
         f'platform = "{platform}"',
         f'ip = "{ip}"',
     ]
-    # Never persist the MAC in config.toml: it is locally unique hardware
-    # identity and tends to leak into logs, screenshots and support bundles.
-    # Prefer the TV_MAC env var; otherwise keep it in a 0600 private file.
-    if mac and not os.environ.get("TV_MAC"):
-        private = CONFIG_DIR / "tv_mac"
-        private.write_text(mac.strip() + "\n")
+    # Preserve the MAC from an existing config on rewrite (stv setup wipes
+    # and recreates this file). WoL needs it; losing it on every setup run
+    # broke `stv on` with "MAC address required for Wake-on-LAN".
+    if not mac and CONFIG_FILE.exists():
+        import tomllib
+
         try:
-            private.chmod(0o600)
-        except OSError:
+            mac = tomllib.loads(CONFIG_FILE.read_text()).get("tv", {}).get("mac", "")
+        except (OSError, tomllib.TOMLDecodeError):
             pass
+    if mac:
+        lines.append(f'mac = "{mac}"')
     if name:
         lines.append(f'name = "{name}"')
     lines.append("")
