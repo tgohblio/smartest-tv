@@ -422,8 +422,32 @@ def on(ctx):
         _print_results(results, ctx.obj["fmt"])
     else:
         d = _get_driver(ctx.obj["tv_name"])
-        _run(d.connect())
+        # Do NOT connect first — an off TV has no listening SSAP port, so
+        # connect() raises before WoL can ever be sent. Wake first, then
+        # optionally confirm the TV came back (but never fail the command
+        # just because confirmation timed out).
         _run(d.power_on())
+        # Confirm via a plain TCP probe rather than a full SSAP connect —
+        # a full connect opens an aiohttp session the CLI never closes.
+        tv_ip = getattr(d, "ip", "")
+
+        async def _wait_up():
+            import socket
+            for _ in range(15):
+                s = socket.socket()
+                s.settimeout(0.5)
+                try:
+                    if tv_ip and s.connect_ex((tv_ip, 3000)) == 0:
+                        return True
+                finally:
+                    s.close()
+                await asyncio.sleep(1)
+            return False
+
+        try:
+            _run(_wait_up())
+        except Exception:
+            pass  # wake was sent; TV may still be booting
         _success(f"{ICONS['on']} TV turning on.")
 
 

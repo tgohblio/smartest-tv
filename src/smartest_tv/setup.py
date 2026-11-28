@@ -263,6 +263,28 @@ async def _pair_tv(tv: dict) -> str:
         webos_client.RECEIVE_TIMEOUT = max(prev_timeout, 60)
         try:
             await driver.connect()
+        except Exception as exc:
+            # Some webOS firmware (e.g. 4.1.0) answers the register frame but
+            # never shows the PROMPT and eventually returns 403. Fall back to
+            # explicit PIN pairing, which forces a code onto the screen.
+            import click
+            from smartest_tv.ui import console as _ui_console
+
+            _ui_console.print(
+                "[muted]PROMPT pairing did not complete "
+                f"({type(exc).__name__}); trying manual PIN instead.[/muted]"
+            )
+            remote = await driver.start_pin_pairing()
+            _ui_console.print(
+                "[muted]A PIN should now be displayed on the TV screen.[/muted]"
+            )
+            pin = click.prompt(
+                "\n  Enter the PIN shown on your TV",
+                type=str,
+                show_default=False,
+            ).strip()
+            await driver.finish_pin_pairing(remote, pin)
+            await driver.connect()
         finally:
             webos_client.RECEIVE_TIMEOUT = prev_timeout
         info = await driver.info()

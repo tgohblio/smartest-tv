@@ -230,6 +230,75 @@ class LGDriver(TVDriver):
         if self._client.client_key and self._client.client_key != client_key:
             self._save_client_key(self._client.client_key)
 
+    async def start_pin_pairing(self):
+        """Open a persistent PIN-pairing socket and ask the TV for a code.
+
+        Some firmware accepts the register frame but silently ignores the
+        on-screen PROMPT, eventually answering 403. PIN pairing forces a code
+        onto the screen. The socket is returned and must be passed to
+        finish_pin_pairing — a new socket invalidates the pending PIN.
+        """
+        import aiohttp
+        session = aiohttp.ClientSession()
+        ws = await session.ws_connect(f"ws://{self.ip}:3000", receive_timeout=10)
+        await ws.send_str(json.dumps({"id": "hello", "type": "hello"}))
+        await asyncio.wait_for(ws.receive(), timeout=10)
+        reg = {
+            "id": "register_0",
+            "type": "register",
+            "payload": {
+                "forcePairing": True,
+                "pairingType": "PIN",
+                "client-key": None,
+                "manifest": {
+                    "appVersion": "1.1",
+                    "manifestVersion": 1,
+                    "permissions": [
+                        "LAUNCH", "CONTROL_AUDIO", "CONTROL_DISPLAY",
+                        "CONTROL_INPUT_TV", "CONTROL_POWER", "READ_APP_STATUS",
+                        "READ_INPUT_DEVICE_LIST", "READ_NETWORK_STATE",
+                        "READ_RUNNING_APPS", "READ_TV_CHANNEL_LIST",
+                        "READ_POWER_STATE", "READ_CURRENT_CHANNEL",
+                    ],
+                    "signatures": [],
+                    "signed": {"appId": "com.hermes.tvcontrol", "vendorId": "com.hermes"},
+                },
+            },
+        }
+        await ws.send_str(json.dumps(reg))
+        return {"ws": ws, "session": session}
+
+    async def finish_pin_pairing(self, remote, pin: str) -> str:
+        """Submit the on-screen PIN on the same socket; persist the key."""
+        ws, session = remote["ws"], remote["session"]
+        frame = {
+            "id": "pin_0",
+            "type": "request",
+            "uri": "ssap://com.webos.service.secondscreen.gateway/pairing/setPin",
+            "payload": {"pin": str(pin).strip()},
+            "client-key": None,
+        }
+        await ws.send_str(json.dumps(frame))
+        key = None
+        end = asyncio.get_event_loop().time() + 20
+        while asyncio.get_event_loop().time() < end:
+            try:
+                msg = await asyncio.wait_for(ws.receive(), timeout=2)
+            except asyncio.TimeoutError:
+                break
+            if msg.type != aiohttp.WSMsgType.TEXT:
+                break
+            data = json.loads(msg.data)
+            key = data.get("client-key") or (data.get("payload") or {}).get("client-key") or key
+            if key:
+                break
+        await ws.close()
+        await session.close()
+        if not key:
+            raise RuntimeError("PIN pairing failed: no client-key returned")
+        self._save_client_key(key)
+        return key
+
     async def _heal_stale_ip(self) -> str | None:
         """Re-resolve the TV by MAC when the configured IP stopped answering.
 
@@ -282,6 +351,16 @@ class LGDriver(TVDriver):
     async def disconnect(self) -> None:
         if self._client:
             await self._client.disconnect()
+            # aiowebostv keeps an aiohttp session alive after disconnect;
+            # close it too or every CLI call leaks one ("Unclosed client session").
+            close_session = getattr(self._client, "close_client_session", None)
+            if close_session is not None:
+                try:
+                    maybe_await = close_session()
+                    if asyncio.iscoroutine(maybe_await):
+                        await maybe_await
+                except Exception:
+                    pass
             self._client = None
 
     async def _ensure(self) -> WebOsClient:
@@ -296,10 +375,41 @@ class LGDriver(TVDriver):
             raise ValueError("MAC address required for Wake-on-LAN")
         mac_bytes = bytes.fromhex(self.mac.replace(":", "").replace("-", ""))
         magic = b"\xff" * 6 + mac_bytes * 16
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.sendto(magic, ("255.255.255.255", 9))
-        sock.close()
+
+        # Send to multiple destinations: some APs drop limited broadcast
+        # from a wired/wireless client, others only forward unicast. Our
+        # verified wake path uses all three plus an explicit interface bind.
+        import struct
+        targets = ["255.255.255.255", self.ip]
+        # Derive the subnet-directed broadcast from the TV IP (/24 is the
+        # common home-LAN shape; derive netmask from the local route if we can).
+        try:
+            octets = self.ip.split(".")
+            targets.append(f"{'.'.join(octets[:3])}.255")
+        except Exception:
+            pass
+
+        dev = None
+        try:
+            dev = struct.pack("256s", b"wlan0")
+        except Exception:
+            pass
+
+        for target in dict.fromkeys(targets):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            if dev:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev)
+                except OSError:
+                    pass
+            try:
+                for _ in range(3):
+                    sock.sendto(magic, (target, 9))
+            except OSError:
+                pass
+            finally:
+                sock.close()
 
     async def power_off(self) -> None:
         c = await self._ensure()
